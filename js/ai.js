@@ -14,6 +14,14 @@
   }
 
   const GEMINI_DEFAULT = 'gemini-2.5-flash';
+  // Gọi fetch, tự thử lại khi bị giới hạn lượt (429) hoặc quá tải (503).
+  async function fetchRetry(url, init, tries = 3) {
+    for (let a = 0; ; a++) {
+      const res = await fetch(url, init);
+      if ((res.status === 429 || res.status === 503) && a < tries - 1) { await new Promise((r) => setTimeout(r, 3000 * (a + 1))); continue; }
+      return res;
+    }
+  }
   let lastError = '';
 
   // Gọi mô hình thật. Trả về chuỗi, hoặc null nếu chưa có key / bị lỗi (khi đó dùng gia sư offline).
@@ -25,7 +33,7 @@
     lastError = '';
     try {
       if (provider === 'openai') {
-        const res = await fetch('https://api.openai.com/v1/chat/completions', {
+        const res = await fetchRetry('https://api.openai.com/v1/chat/completions', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + apiKey },
           body: JSON.stringify({ model: st.model || 'gpt-4o-mini', temperature: 0.4, messages: [{ role: 'system', content: system }, { role: 'user', content: user }] }),
@@ -37,7 +45,7 @@
       // Google Gemini (generateContent)
       let model = (st.model || '').trim();
       if (!model || /^gpt/i.test(model)) model = GEMINI_DEFAULT;
-      const res = await fetch('https://generativelanguage.googleapis.com/v1beta/models/' + encodeURIComponent(model) + ':generateContent', {
+      const res = await fetchRetry('https://generativelanguage.googleapis.com/v1beta/models/' + encodeURIComponent(model) + ':generateContent', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey },
         body: JSON.stringify({
@@ -61,7 +69,7 @@
       return null;
     }
   }
-  const lessonText = (ch) => ch.topics.map((t) => `## ${t.title}\n${t.content}`).join('\n\n').slice(0, 6000);
+  const lessonText = (ch, max = 6000) => ch.topics.map((t) => `## ${t.title}\n${t.content}`).join('\n\n').slice(0, max);
   const answerText = (q) => (q.type === 'mcq' ? q.options[q.answer] : String(q.answer));
 
   async function chat(ch, question) {
@@ -109,35 +117,63 @@
   }
 
 
-  // Sinh câu hỏi trắc nghiệm từ bài giảng bằng AI. Trả về số câu tạo được (0 nếu chưa có key / lỗi).
-  async function generateQuestions(chapters, perChapter = 8) {
+  // Câu hỏi về thông tin hành chính (không phải kiến thức) sẽ bị loại.
+  const JUNK_Q = /(địa chỉ e-?mail|số điện thoại|giảng viên|trường đại học|đại học đà nẵng|kết thúc bằng|xuất hiện ở dòng|slide số|trang bìa|tên (?:của )?(?:trường|khoa)|who is the lecturer|phone number)/i;
+  const wc = (s) => (String(s).match(/\S+/g) || []).length;
+
+  async function pool(items, limit, fn) {
+    let i = 0;
+    const run = async () => { while (i < items.length) { const k = i++; await fn(items[k], k); } };
+    await Promise.all(Array.from({ length: Math.min(limit, items.length) }, run));
+  }
+
+  // Sinh câu hỏi trắc nghiệm từ bài giảng bằng AI (các chương chạy song song, tối đa 3 chương cùng lúc).
+  // Trả về số câu tạo được (0 nếu chưa có key / lỗi). Chương nào AI đã trả lời hợp lệ sẽ được gắn _aiTried.
+  async function generateQuestions(chapters, perChapter = 8, onProgress) {
     if (!online()) return 0;
-    const { uid } = TL.u;
-    let made = 0;
-    for (const ch of chapters) {
+    const { uid, norm } = TL.u;
+    let made = 0, done = 0;
+    await pool(chapters, 3, async (ch) => {
+      const words = ch.topics.reduce((n, t) => n + wc(t.content), 0);
+      if (words < 30) { ch._aiTried = true; done++; onProgress && onProgress(done, chapters.length); return; }
+      const n = Math.max(2, Math.min(perChapter, Math.round(words / 45)));
       const raw = await callLLM(
-        'Bạn là giảng viên ra đề bằng tiếng Việt. Chỉ trả về JSON hợp lệ, không thêm chữ nào khác.',
-        `Dựa CHỈ trên bài giảng dưới đây, hãy ra ${perChapter} câu trắc nghiệm (mỗi câu đúng 4 lựa chọn, đúng 1 đáp án).\n` +
-        'Trả về mảng JSON, mỗi phần tử có dạng: {"topic": "tên chủ đề", "prompt": "câu hỏi", "options": ["A","B","C","D"], "answer": số thứ tự đáp án đúng bắt đầu từ 0, "explain": "giải thích ngắn", "hint": "gợi ý không lộ đáp án", "keywords": ["từ khoá"], "level": 1|2|3 (1 dễ, 3 khó)}.\n' +
-        'Các lựa chọn sai phải hợp lý, không trùng nhau.\n\nBÀI GIẢNG:\n' + lessonText(ch), { json: true });
-      if (!raw) continue;
+        'Bạn là giảng viên ra đề kiểm tra kiến thức. Chỉ trả về JSON hợp lệ, không thêm chữ nào khác.',
+        `Dựa CHỈ trên bài giảng dưới đây, hãy ra TỐI ĐA ${n} câu trắc nghiệm (mỗi câu đúng 4 lựa chọn, đúng 1 đáp án). Viết bằng cùng ngôn ngữ với bài giảng.\n` +
+        'QUY TẮC:\n' +
+        '- Chỉ hỏi về KIẾN THỨC cốt lõi: khái niệm, định nghĩa, quy trình/các bước, so sánh/phân biệt, nguyên nhân – kết quả, ví dụ áp dụng, công thức.\n' +
+        '- TUYỆT ĐỐI KHÔNG hỏi về thông tin hành chính hoặc hình thức của tài liệu: tên trường, khoa, giảng viên, email, số điện thoại, năm/ngày, số slide/trang, vị trí của câu trong bài, lời cảm ơn, mục lục, tài liệu tham khảo. Bỏ qua hoàn toàn các phần đó.\n' +
+        '- Câu hỏi phải tự đứng được, không viết kiểu “theo bài giảng”, “ở slide này”.\n' +
+        '- Nếu bài giảng không đủ kiến thức thật để ra đủ câu, hãy ra ÍT câu hơn, thậm chí trả về mảng rỗng []. Không bịa thêm cho đủ số.\n' +
+        '- Các lựa chọn sai phải hợp lý, cùng loại với đáp án đúng, không trùng nhau. Vị trí đáp án đúng phải đa dạng.\n' +
+        'Trả về mảng JSON, mỗi phần tử có dạng: {"topic": "tên chủ đề", "prompt": "câu hỏi", "options": ["A","B","C","D"], "answer": số thứ tự đáp án đúng bắt đầu từ 0, "explain": "giải thích ngắn", "hint": "gợi ý không lộ đáp án", "keywords": ["từ khoá"], "level": 1|2|3 (1 dễ, 3 khó)}.\n\n' +
+        'BÀI GIẢNG:\n' + lessonText(ch, 12000), { json: true });
+      done++; onProgress && onProgress(done, chapters.length);
+      if (!raw) return;
       let arr;
-      try { arr = JSON.parse(raw.replace(/^```(?:json)?|```$/g, '').trim()); } catch (e) { continue; }
+      try { arr = JSON.parse(raw.replace(/^\s*```(?:json)?|```\s*$/g, '').trim()); } catch (e) { return; }
       if (!Array.isArray(arr)) arr = arr?.questions;
-      if (!Array.isArray(arr)) continue;
+      if (!Array.isArray(arr)) return;
+      ch._aiTried = true;
+      const seen = new Set(ch.questions.map((q) => norm(q.prompt).trim()));
       let rr = 0;
       arr.forEach((o) => {
         if (!o || !o.prompt || !Array.isArray(o.options) || o.options.length < 2) return;
         const ans = Number(o.answer);
         if (!Number.isInteger(ans) || ans < 0 || ans >= o.options.length) return;
+        if (JUNK_Q.test(o.prompt) || JUNK_Q.test(o.explain || '')) return;
+        const opts = o.options.map(String);
+        if (new Set(opts.map((x) => norm(x).trim())).size !== opts.length) return;
+        const key = norm(o.prompt).trim();
+        if (seen.has(key)) return; seen.add(key);
         const tp = ch.topics.find((t) => o.topic && t.title.toLowerCase().includes(String(o.topic).toLowerCase())) || ch.topics[rr % ch.topics.length];
         const stage = [1, 2, 2, 3][rr++ % 4];
-        ch.questions.push({ id: uid('q'), topicId: tp.id, stage, type: 'mcq', prompt: String(o.prompt), options: o.options.map(String), answer: ans,
+        ch.questions.push({ id: uid('q'), topicId: tp.id, stage, type: 'mcq', prompt: String(o.prompt), options: opts, answer: ans,
           explain: String(o.explain || ''), hint: String(o.hint || ''), keywords: (o.keywords || []).map((k) => String(k).toLowerCase()),
           source: 'ai', status: 'pending', verified: true });
         made++;
       });
-    }
+    });
     return made;
   }
 

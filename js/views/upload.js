@@ -7,6 +7,7 @@
   async function analyze() {
     if (!lectureText.trim()) return toast('Hãy chọn tệp hoặc dán nội dung bài giảng.');
     const chapters = TL.importer.parseLecture(lectureText, S().state.draftName || 'Bài giảng');
+    if (!chapters.length) return toast('Không tìm thấy nội dung kiến thức nào. Kiểm tra lại bài giảng (có thể toàn bìa, liên hệ hoặc mục lục).');
     let teacher = [];
     if (questionText.trim()) {
       try { teacher = TL.importer.parseQuestions(questionText); } catch (e) { toast('Không đọc được câu hỏi: ' + e.message); }
@@ -14,9 +15,15 @@
     TL.importer.attachQuestions(chapters, teacher);
     const need = chapters.filter((c) => c.questions.length < 6);
     let made = 0;
-    if (need.length && TL.ai.online()) { toast('AI đang sinh câu hỏi…'); made = await TL.ai.generateQuestions(need); }
-    const still = chapters.filter((c) => c.questions.length < 6);
+    if (need.length && TL.ai.online()) {
+      toast('AI đang sinh câu hỏi…');
+      made = await TL.ai.generateQuestions(need, 8, (d, n) => toast(`AI đang sinh câu hỏi… (${d}/${n} chương)`));
+    }
+    // Chỉ dùng bộ sinh offline cho chương mà AI không trả lời được (chưa có key hoặc lỗi);
+    // chương AI đã xử lý mà ra ít/không có câu thì giữ nguyên, không bịa thêm.
+    const still = chapters.filter((c) => c.questions.length < 6 && !c._aiTried);
     if (still.length) made += TL.importer.generateQuestions(still);
+    chapters.forEach((c) => { delete c._aiTried; });
     S().state.draft = { title: S().state.draftName || chapters[0]?.title || 'Khoá học mới', chapters, teacherCount: teacher.length, aiCount: made };
     S().save();
     toast(`Đã tách ${chapters.length} chương · ${teacher.length} câu của bạn · ${made} câu AI sinh cần duyệt.`);

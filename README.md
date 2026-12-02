@@ -20,3 +20,6 @@ Dữ liệu lưu trong `localStorage` của trình duyệt (key `tulap.v1`).
 
 ## Tạo bản một file
 `python3 scripts/build_single.py` → `dist/tulap.html`
+
+## Lọc nội dung khi nhập bài giảng
+`js/importer.js` tự bỏ trang bìa, email/số điện thoại, "Cảm ơn / Q&A", mục lục, tài liệu tham khảo, tiêu đề lặp ở mỗi slide, và gộp chương quá ngắn (< 40 từ) vào chương kề bên. `js/ai.js` dặn AI chỉ hỏi kiến thức cốt lõi, cho phép ra ít câu nếu bài không đủ nội dung, sinh câu hỏi các chương song song (tối đa 3 chương cùng lúc) và tự thử lại khi gặp lỗi 429/503.

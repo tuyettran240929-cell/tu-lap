@@ -829,6 +829,14 @@ window.TL = window.TL || {};
   }
 
   const GEMINI_DEFAULT = 'gemini-2.5-flash';
+  // Gọi fetch, tự thử lại khi bị giới hạn lượt (429) hoặc quá tải (503).
+  async function fetchRetry(url, init, tries = 3) {
+    for (let a = 0; ; a++) {
+      const res = await fetch(url, init);
+      if ((res.status === 429 || res.status === 503) && a < tries - 1) { await new Promise((r) => setTimeout(r, 3000 * (a + 1))); continue; }
+      return res;
+    }
+  }
   let lastError = '';
 
   // Gọi mô hình thật. Trả về chuỗi, hoặc null nếu chưa có key / bị lỗi (khi đó dùng gia sư offline).
@@ -840,7 +848,7 @@ window.TL = window.TL || {};
     lastError = '';
     try {
       if (provider === 'openai') {
-        const res = await fetch('https://api.openai.com/v1/chat/completions', {
+        const res = await fetchRetry('https://api.openai.com/v1/chat/completions', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + apiKey },
           body: JSON.stringify({ model: st.model || 'gpt-4o-mini', temperature: 0.4, messages: [{ role: 'system', content: system }, { role: 'user', content: user }] }),
@@ -852,7 +860,7 @@ window.TL = window.TL || {};
       // Google Gemini (generateContent)
       let model = (st.model || '').trim();
       if (!model || /^gpt/i.test(model)) model = GEMINI_DEFAULT;
-      const res = await fetch('https://generativelanguage.googleapis.com/v1beta/models/' + encodeURIComponent(model) + ':generateContent', {
+      const res = await fetchRetry('https://generativelanguage.googleapis.com/v1beta/models/' + encodeURIComponent(model) + ':generateContent', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey },
         body: JSON.stringify({
@@ -876,7 +884,7 @@ window.TL = window.TL || {};
       return null;
     }
   }
-  const lessonText = (ch) => ch.topics.map((t) => `## ${t.title}\n${t.content}`).join('\n\n').slice(0, 6000);
+  const lessonText = (ch, max = 6000) => ch.topics.map((t) => `## ${t.title}\n${t.content}`).join('\n\n').slice(0, max);
   const answerText = (q) => (q.type === 'mcq' ? q.options[q.answer] : String(q.answer));
 
   async function chat(ch, question) {
@@ -924,35 +932,63 @@ window.TL = window.TL || {};
   }
 
 
-  // Sinh câu hỏi trắc nghiệm từ bài giảng bằng AI. Trả về số câu tạo được (0 nếu chưa có key / lỗi).
-  async function generateQuestions(chapters, perChapter = 8) {
+  // Câu hỏi về thông tin hành chính (không phải kiến thức) sẽ bị loại.
+  const JUNK_Q = /(địa chỉ e-?mail|số điện thoại|giảng viên|trường đại học|đại học đà nẵng|kết thúc bằng|xuất hiện ở dòng|slide số|trang bìa|tên (?:của )?(?:trường|khoa)|who is the lecturer|phone number)/i;
+  const wc = (s) => (String(s).match(/\S+/g) || []).length;
+
+  async function pool(items, limit, fn) {
+    let i = 0;
+    const run = async () => { while (i < items.length) { const k = i++; await fn(items[k], k); } };
+    await Promise.all(Array.from({ length: Math.min(limit, items.length) }, run));
+  }
+
+  // Sinh câu hỏi trắc nghiệm từ bài giảng bằng AI (các chương chạy song song, tối đa 3 chương cùng lúc).
+  // Trả về số câu tạo được (0 nếu chưa có key / lỗi). Chương nào AI đã trả lời hợp lệ sẽ được gắn _aiTried.
+  async function generateQuestions(chapters, perChapter = 8, onProgress) {
     if (!online()) return 0;
-    const { uid } = TL.u;
-    let made = 0;
-    for (const ch of chapters) {
+    const { uid, norm } = TL.u;
+    let made = 0, done = 0;
+    await pool(chapters, 3, async (ch) => {
+      const words = ch.topics.reduce((n, t) => n + wc(t.content), 0);
+      if (words < 30) { ch._aiTried = true; done++; onProgress && onProgress(done, chapters.length); return; }
+      const n = Math.max(2, Math.min(perChapter, Math.round(words / 45)));
       const raw = await callLLM(
-        'Bạn là giảng viên ra đề bằng tiếng Việt. Chỉ trả về JSON hợp lệ, không thêm chữ nào khác.',
-        `Dựa CHỈ trên bài giảng dưới đây, hãy ra ${perChapter} câu trắc nghiệm (mỗi câu đúng 4 lựa chọn, đúng 1 đáp án).\n` +
-        'Trả về mảng JSON, mỗi phần tử có dạng: {"topic": "tên chủ đề", "prompt": "câu hỏi", "options": ["A","B","C","D"], "answer": số thứ tự đáp án đúng bắt đầu từ 0, "explain": "giải thích ngắn", "hint": "gợi ý không lộ đáp án", "keywords": ["từ khoá"], "level": 1|2|3 (1 dễ, 3 khó)}.\n' +
-        'Các lựa chọn sai phải hợp lý, không trùng nhau.\n\nBÀI GIẢNG:\n' + lessonText(ch), { json: true });
-      if (!raw) continue;
+        'Bạn là giảng viên ra đề kiểm tra kiến thức. Chỉ trả về JSON hợp lệ, không thêm chữ nào khác.',
+        `Dựa CHỈ trên bài giảng dưới đây, hãy ra TỐI ĐA ${n} câu trắc nghiệm (mỗi câu đúng 4 lựa chọn, đúng 1 đáp án). Viết bằng cùng ngôn ngữ với bài giảng.\n` +
+        'QUY TẮC:\n' +
+        '- Chỉ hỏi về KIẾN THỨC cốt lõi: khái niệm, định nghĩa, quy trình/các bước, so sánh/phân biệt, nguyên nhân – kết quả, ví dụ áp dụng, công thức.\n' +
+        '- TUYỆT ĐỐI KHÔNG hỏi về thông tin hành chính hoặc hình thức của tài liệu: tên trường, khoa, giảng viên, email, số điện thoại, năm/ngày, số slide/trang, vị trí của câu trong bài, lời cảm ơn, mục lục, tài liệu tham khảo. Bỏ qua hoàn toàn các phần đó.\n' +
+        '- Câu hỏi phải tự đứng được, không viết kiểu “theo bài giảng”, “ở slide này”.\n' +
+        '- Nếu bài giảng không đủ kiến thức thật để ra đủ câu, hãy ra ÍT câu hơn, thậm chí trả về mảng rỗng []. Không bịa thêm cho đủ số.\n' +
+        '- Các lựa chọn sai phải hợp lý, cùng loại với đáp án đúng, không trùng nhau. Vị trí đáp án đúng phải đa dạng.\n' +
+        'Trả về mảng JSON, mỗi phần tử có dạng: {"topic": "tên chủ đề", "prompt": "câu hỏi", "options": ["A","B","C","D"], "answer": số thứ tự đáp án đúng bắt đầu từ 0, "explain": "giải thích ngắn", "hint": "gợi ý không lộ đáp án", "keywords": ["từ khoá"], "level": 1|2|3 (1 dễ, 3 khó)}.\n\n' +
+        'BÀI GIẢNG:\n' + lessonText(ch, 12000), { json: true });
+      done++; onProgress && onProgress(done, chapters.length);
+      if (!raw) return;
       let arr;
-      try { arr = JSON.parse(raw.replace(/^```(?:json)?|```$/g, '').trim()); } catch (e) { continue; }
+      try { arr = JSON.parse(raw.replace(/^\s*```(?:json)?|```\s*$/g, '').trim()); } catch (e) { return; }
       if (!Array.isArray(arr)) arr = arr?.questions;
-      if (!Array.isArray(arr)) continue;
+      if (!Array.isArray(arr)) return;
+      ch._aiTried = true;
+      const seen = new Set(ch.questions.map((q) => norm(q.prompt).trim()));
       let rr = 0;
       arr.forEach((o) => {
         if (!o || !o.prompt || !Array.isArray(o.options) || o.options.length < 2) return;
         const ans = Number(o.answer);
         if (!Number.isInteger(ans) || ans < 0 || ans >= o.options.length) return;
+        if (JUNK_Q.test(o.prompt) || JUNK_Q.test(o.explain || '')) return;
+        const opts = o.options.map(String);
+        if (new Set(opts.map((x) => norm(x).trim())).size !== opts.length) return;
+        const key = norm(o.prompt).trim();
+        if (seen.has(key)) return; seen.add(key);
         const tp = ch.topics.find((t) => o.topic && t.title.toLowerCase().includes(String(o.topic).toLowerCase())) || ch.topics[rr % ch.topics.length];
         const stage = [1, 2, 2, 3][rr++ % 4];
-        ch.questions.push({ id: uid('q'), topicId: tp.id, stage, type: 'mcq', prompt: String(o.prompt), options: o.options.map(String), answer: ans,
+        ch.questions.push({ id: uid('q'), topicId: tp.id, stage, type: 'mcq', prompt: String(o.prompt), options: opts, answer: ans,
           explain: String(o.explain || ''), hint: String(o.hint || ''), keywords: (o.keywords || []).map((k) => String(k).toLowerCase()),
           source: 'ai', status: 'pending', verified: true });
         made++;
       });
-    }
+    });
     return made;
   }
 
@@ -965,30 +1001,109 @@ window.TL = window.TL || {};
 (function (TL) {
   const { uid, shuffle, norm } = TL.u;
 
+  // ---- loại nội dung không phải kiến thức: bìa, liên hệ, cảm ơn, mục lục, tài liệu tham khảo ----
+  const RE_EMAIL = /[\w.+-]+@[\w-]+(\.[\w-]+)+/;
+  const RE_URL = /\b(https?:\/\/|www\.)\S+/i;
+  const RE_PHONE = /^[^a-zA-ZÀ-ỹ]*(?:\+?\d[\s.()-]?){9,}[^a-zA-ZÀ-ỹ]*$|(?:điện thoại|tel|phone|hotline|sđt)\W*[+\d][\d\s.()-]{7,}/i;
+  const RE_PAGE = /^(?:\d{1,3}|(?:slide|trang|page)\s*\d+(?:\s*\/\s*\d+)?)$/i;
+  // dòng mở đầu một phần "bỏ qua" (bỏ cả các dòng sau nó tới tiêu đề kế tiếp)
+  const RE_SECTION = /^(?:thank(?:s| you)[^.]{0,30}|cảm ơn[^.]{0,30}|cám ơn[^.]{0,30}|q\s*&\s*a|questions?\??|hỏi\s*đáp|mục lục|table of contents|agenda|tài liệu tham khảo|references?|bibliography|liên hệ|thông tin liên hệ|contact(?: us)?)\s*[:!.]?$/i;
+  const RE_SECTION_SHORT = /^(?:mục lục|table of contents|agenda)\s*[:!.]?$/i; // mục lục chỉ bỏ tối đa ~25 dòng
+  // thông tin bìa (chỉ xét ở ~30 dòng đầu, dòng ngắn, không kết thúc bằng dấu chấm)
+  const RE_COVER = /(?:^|\b)(?:đại học|trường (?:đại học|cao đẳng|đh)|university|faculty|department|giảng viên|lecturer|instructor|presented by|người trình bày|sinh viên thực hiện|gvhd|mssv|học kỳ|semester|năm học|academic year)\b|^(?:khoa|bộ môn)\s+(?!học\b)\S+/i;
+
+  const headingKey = (l) => l.replace(/^#+\s*/, '').replace(/^\d+(?:\.\d+)*[.)]?\s+/, '').trim();
+
+  function isNoiseLine(l) {
+    const s = l.trim();
+    if (!s) return false;
+    return RE_EMAIL.test(s) || RE_URL.test(s) || RE_PHONE.test(s) || RE_PAGE.test(s);
+  }
+
+  function stripNoise(lines, isHeading, isCh) {
+    const norm1 = (l) => l.trim().replace(/\s+/g, ' ').toLowerCase();
+    // dòng lặp lại (đầu/chân trang slide): xoá khi lặp >= 4 lần; tiêu đề chương lặp thì giữ lần đầu (parse sẽ gộp)
+    const count = {};
+    lines.forEach((l) => { const k = norm1(l); if (k.length >= 6 && k.length <= 90) count[k] = (count[k] || 0) + 1; });
+    const out = [];
+    let seen = 0, skip = false, skipLeft = Infinity;
+    lines.forEach((raw) => {
+      const l = raw.trim();
+      if (!l) { if (!skip) out.push(''); return; }
+      seen++;
+      const hd = isHeading(l);
+      const key = headingKey(l);
+      if (RE_SECTION.test(key)) { skip = true; skipLeft = RE_SECTION_SHORT.test(key) ? 25 : Infinity; return; }
+      if (skip) {
+        if (hd && !RE_SECTION.test(key)) skip = false;
+        else if (--skipLeft < 0) skip = false;
+        else return;
+      }
+      if (isNoiseLine(l)) return;
+      if (seen <= 30 && l.length <= 70 && !/[.!?]$/.test(l) && RE_COVER.test(l)) return;
+      const k = norm1(l);
+      if (!hd && !isCh(l) && (count[k] || 0) >= 4) return;
+      out.push(raw);
+    });
+    return out;
+  }
+
+  const wordCount = (s) => (String(s).match(/\S+/g) || []).length;
+  const chapterWords = (c) => c.topics.reduce((n, t) => n + wordCount(t.content), 0);
+  const MIN_CHAPTER_WORDS = 40;
+
   // ---- lecture text -> chapters/topics ----
   function parseLecture(text, fallbackTitle = 'Bài giảng') {
-    const lines = String(text || '').replace(/\r/g, '').split('\n');
+    const rawLines = String(text || '').replace(/\r/g, '').split('\n');
     const chapters = [];
     let ch = null, tp = null;
     const isCh = (l) => /^#\s+/.test(l) || /^(chương|chapter|bài)\s+[\divxlc]+\b/i.test(l);
     const isTp = (l) => /^#{2,3}\s+/.test(l) || /^\d+\.\d+\.?\s+\S/.test(l);
     const clean = (l) => l.replace(/^#+\s*/, '').replace(/^(chương|chapter|bài)\s+[\divxlc]+\s*[:.\-–·]?\s*/i, '').trim() || l.replace(/^#+\s*/, '').trim();
     const newCh = (title) => { ch = { id: uid('c'), title, topics: [], questions: [], formulas: '' }; chapters.push(ch); tp = null; };
-    const newTp = (title) => { if (!ch) newCh(fallbackTitle); tp = { id: uid('t'), title, content: '' }; ch.topics.push(tp); };
+    const newTp = (title) => { if (!ch) { newCh(fallbackTitle); ch.implicit = true; } tp = { id: uid('t'), title, content: '' }; ch.topics.push(tp); };
+    const lines = stripNoise(rawLines, (l) => isCh(l.trim()) || isTp(l.trim()), (l) => isCh(l.trim()));
     lines.forEach((raw) => {
       const l = raw.trim();
       if (!l) { if (tp) tp.content += '\n'; return; }
-      if (isCh(l)) newCh(clean(l));
+      if (isCh(l)) {
+        const title = clean(l);
+        // tiêu đề chương lặp lại (đầu/chân mỗi slide): không mở chương mới
+        const same = chapters.find((c) => norm(c.title).trim() === norm(title).trim());
+        if (same) { if (same !== ch) { ch = same; tp = ch.topics[ch.topics.length - 1] || null; } return; }
+        newCh(title);
+      }
       else if (isTp(l)) newTp(l.replace(/^#+\s*/, '').replace(/^\d+\.\d+\.?\s+/, ''));
       else { if (!tp) newTp(ch && ch.topics.length === 0 ? 'Tổng quan' : 'Nội dung'); tp.content += (tp.content && !tp.content.endsWith('\n') ? ' ' : '') + l; }
     });
     chapters.forEach((c) => {
       c.topics = c.topics.filter((t) => t.content.trim()).map((t) => ({ ...t, content: t.content.replace(/\n{3,}/g, '\n\n').trim() }));
-      if (!c.topics.length) c.topics.push({ id: uid('t'), title: 'Tổng quan', content: '(Chưa có nội dung)' });
     });
+    // bỏ chương không có nội dung kiến thức (ví dụ chương chỉ có trang bìa)
+    let kept = chapters.filter((c) => c.topics.length);
+    // phần mở đầu ngắn nằm trước chương đầu tiên (dòng bìa còn sót) thì bỏ, không gộp vào chương
+    if (kept.length > 1 && kept[0].implicit && chapterWords(kept[0]) < MIN_CHAPTER_WORDS) kept.shift();
+    kept.forEach((c) => { delete c.implicit; });
+    // gộp chương quá ngắn vào chương liền kề thay vì để thành chương riêng
+    for (let i = 0; i < kept.length && kept.length > 1; ) {
+      if (chapterWords(kept[i]) >= MIN_CHAPTER_WORDS) { i++; continue; }
+      const into = i > 0 ? kept[i - 1] : kept[i + 1];
+      if (i > 0) into.topics.push(...kept[i].topics); else into.topics.unshift(...kept[i].topics);
+      kept.splice(i, 1);
+      if (i > 0) i--;
+    }
+    // chỉ có 1 chương nhưng rất nhiều chủ đề (thường là slide): chia thành các chương ~6 chủ đề
+    if (kept.length === 1 && kept[0].topics.length >= 10) {
+      const tps = kept[0].topics, per = Math.ceil(tps.length / Math.ceil(tps.length / 6)), out = [];
+      for (let i = 0; i < tps.length; i += per) {
+        const chunk = tps.slice(i, i + per);
+        out.push({ id: uid('c'), title: chunk[0].title.slice(0, 60), questions: [], formulas: '', topics: chunk });
+      }
+      kept = out;
+    }
     // No headings at all: split long text into ~3 chapters by paragraph
-    if (chapters.length === 1 && chapters[0].topics.length === 1) {
-      const paras = chapters[0].topics[0].content.split(/\n\s*\n/).filter((p) => p.trim());
+    if (kept.length === 1 && kept[0].topics.length === 1) {
+      const paras = kept[0].topics[0].content.split(/\n\s*\n/).filter((p) => p.trim());
       if (paras.length >= 4) {
         const per = Math.ceil(paras.length / Math.min(4, Math.ceil(paras.length / 2)));
         const out = [];
@@ -1000,7 +1115,7 @@ window.TL = window.TL || {};
         return out;
       }
     }
-    return chapters;
+    return kept;
   }
 
   // ---- CSV/JSON questions ----
@@ -1073,7 +1188,7 @@ window.TL = window.TL || {};
     const defs = [];
     chapters.forEach((ch) => ch.topics.forEach((t) => (t.content || '').split(/(?<=[.!?])\s+|\n+/).forEach((s) => {
       const m = s.trim().match(/^(.{3,60}?)\s+(là|được gọi là|bằng|gồm)\s+(.{8,}?)[.!?]?$/i);
-      if (m) {
+      if (m && !isNoiseLine(s)) {
         const term = m[1].replace(/^(trong đó|ví dụ|khi đó|còn|với|nếu)[, ]+/i, '').trim();
         if (term.split(/\s+/).length <= 8) defs.push({ ch, t, term, verb: m[2], rest: m[3], s });
       }
@@ -1163,7 +1278,7 @@ window.TL = window.TL || {};
     return await file.text();
   }
 
-  TL.importer = { parseLecture, parseQuestions, attachQuestions, generateQuestions, fileToText };
+  TL.importer = { parseLecture, isNoiseLine, parseQuestions, attachQuestions, generateQuestions, fileToText };
 })(window.TL);
 
 </script>
@@ -1905,6 +2020,7 @@ window.TL = window.TL || {};
   async function analyze() {
     if (!lectureText.trim()) return toast('Hãy chọn tệp hoặc dán nội dung bài giảng.');
     const chapters = TL.importer.parseLecture(lectureText, S().state.draftName || 'Bài giảng');
+    if (!chapters.length) return toast('Không tìm thấy nội dung kiến thức nào. Kiểm tra lại bài giảng (có thể toàn bìa, liên hệ hoặc mục lục).');
     let teacher = [];
     if (questionText.trim()) {
       try { teacher = TL.importer.parseQuestions(questionText); } catch (e) { toast('Không đọc được câu hỏi: ' + e.message); }
@@ -1912,9 +2028,15 @@ window.TL = window.TL || {};
     TL.importer.attachQuestions(chapters, teacher);
     const need = chapters.filter((c) => c.questions.length < 6);
     let made = 0;
-    if (need.length && TL.ai.online()) { toast('AI đang sinh câu hỏi…'); made = await TL.ai.generateQuestions(need); }
-    const still = chapters.filter((c) => c.questions.length < 6);
+    if (need.length && TL.ai.online()) {
+      toast('AI đang sinh câu hỏi…');
+      made = await TL.ai.generateQuestions(need, 8, (d, n) => toast(`AI đang sinh câu hỏi… (${d}/${n} chương)`));
+    }
+    // Chỉ dùng bộ sinh offline cho chương mà AI không trả lời được (chưa có key hoặc lỗi);
+    // chương AI đã xử lý mà ra ít/không có câu thì giữ nguyên, không bịa thêm.
+    const still = chapters.filter((c) => c.questions.length < 6 && !c._aiTried);
     if (still.length) made += TL.importer.generateQuestions(still);
+    chapters.forEach((c) => { delete c._aiTried; });
     S().state.draft = { title: S().state.draftName || chapters[0]?.title || 'Khoá học mới', chapters, teacherCount: teacher.length, aiCount: made };
     S().save();
     toast(`Đã tách ${chapters.length} chương · ${teacher.length} câu của bạn · ${made} câu AI sinh cần duyệt.`);

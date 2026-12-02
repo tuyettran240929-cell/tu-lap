@@ -1,4 +1,4 @@
-const CACHE = 'tulap-v2';
+const CACHE = 'tulap-v3';
 const ASSETS = [
   './',
   './index.html',
