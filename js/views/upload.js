@@ -13,7 +13,10 @@
     }
     TL.importer.attachQuestions(chapters, teacher);
     const need = chapters.filter((c) => c.questions.length < 6);
-    const made = need.length ? TL.importer.generateQuestions(need) : 0;
+    let made = 0;
+    if (need.length && TL.ai.online()) { toast('AI đang sinh câu hỏi…'); made = await TL.ai.generateQuestions(need); }
+    const still = chapters.filter((c) => c.questions.length < 6);
+    if (still.length) made += TL.importer.generateQuestions(still);
     S().state.draft = { title: S().state.draftName || chapters[0]?.title || 'Khoá học mới', chapters, teacherCount: teacher.length, aiCount: made };
     S().save();
     toast(`Đã tách ${chapters.length} chương · ${teacher.length} câu của bạn · ${made} câu AI sinh cần duyệt.`);

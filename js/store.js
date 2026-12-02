@@ -2,7 +2,7 @@
   const KEY = 'tulap.v1';
   const DEFAULT_SETTINGS = {
     quizPass: 70, practiceUnlock: 75, testPass: 70, cooldownHours: 24,
-    testMinutes: 15, testCount: 6, unlockAll: false, apiKey: '', model: 'gpt-4o-mini',
+    testMinutes: 15, testCount: 6, unlockAll: false, provider: 'gemini', apiKey: '', model: 'gemini-2.5-flash',
   };
   let state;
 

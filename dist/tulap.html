@@ -737,7 +737,7 @@ window.TL = window.TL || {};
   const KEY = 'tulap.v1';
   const DEFAULT_SETTINGS = {
     quizPass: 70, practiceUnlock: 75, testPass: 70, cooldownHours: 24,
-    testMinutes: 15, testCount: 6, unlockAll: false, apiKey: '', model: 'gpt-4o-mini',
+    testMinutes: 15, testCount: 6, unlockAll: false, provider: 'gemini', apiKey: '', model: 'gemini-2.5-flash',
   };
   let state;
 
@@ -828,19 +828,50 @@ window.TL = window.TL || {};
       .filter((x) => x.score > 0).sort((a, b) => b.score - a.score).slice(0, k);
   }
 
-  async function callLLM(system, user) {
-    const { apiKey, model } = TL.store.state.settings;
+  const GEMINI_DEFAULT = 'gemini-2.5-flash';
+  let lastError = '';
+
+  // Gọi mô hình thật. Trả về chuỗi, hoặc null nếu chưa có key / bị lỗi (khi đó dùng gia sư offline).
+  async function callLLM(system, user, opts = {}) {
+    const st = TL.store.state.settings;
+    const apiKey = (st.apiKey || '').trim();
     if (!apiKey) return null;
+    const provider = st.provider || 'gemini';
+    lastError = '';
     try {
-      const res = await fetch('https://api.openai.com/v1/chat/completions', {
+      if (provider === 'openai') {
+        const res = await fetch('https://api.openai.com/v1/chat/completions', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + apiKey },
+          body: JSON.stringify({ model: st.model || 'gpt-4o-mini', temperature: 0.4, messages: [{ role: 'system', content: system }, { role: 'user', content: user }] }),
+        });
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        const j = await res.json();
+        return j.choices?.[0]?.message?.content?.trim() || null;
+      }
+      // Google Gemini (generateContent)
+      let model = (st.model || '').trim();
+      if (!model || /^gpt/i.test(model)) model = GEMINI_DEFAULT;
+      const res = await fetch('https://generativelanguage.googleapis.com/v1beta/models/' + encodeURIComponent(model) + ':generateContent', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + apiKey },
-        body: JSON.stringify({ model: model || 'gpt-4o-mini', temperature: 0.4, messages: [{ role: 'system', content: system }, { role: 'user', content: user }] }),
+        headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey },
+        body: JSON.stringify({
+          systemInstruction: { parts: [{ text: system }] },
+          contents: [{ role: 'user', parts: [{ text: user }] }],
+          generationConfig: Object.assign({ temperature: 0.4 }, opts.json ? { responseMimeType: 'application/json' } : {}),
+        }),
       });
-      if (!res.ok) throw new Error('HTTP ' + res.status);
+      if (!res.ok) {
+        let msg = 'HTTP ' + res.status;
+        try { msg += ' – ' + ((await res.json()).error?.message || '').slice(0, 160); } catch (e) {}
+        throw new Error(msg);
+      }
       const j = await res.json();
-      return j.choices?.[0]?.message?.content?.trim() || null;
+      const text = (j.candidates?.[0]?.content?.parts || []).map((p) => p.text || '').join('').trim();
+      if (!text) throw new Error('Phản hồi rỗng (có thể bị bộ lọc an toàn chặn)');
+      return text;
     } catch (e) {
+      lastError = e.message || String(e);
       console.warn('LLM lỗi, dùng gia sư offline', e);
       return null;
     }
@@ -852,13 +883,14 @@ window.TL = window.TL || {};
     const llm = await callLLM(
       `Bạn là gia sư tiếng Việt cho chương "${ch.title}". Giải thích ngắn gọn, dựa trên bài giảng dưới đây, kết thúc bằng một câu hỏi để người học tự kiểm tra.\n\n${lessonText(ch)}`, question);
     if (llm) return llm;
+    const note = lastError ? `(Không gọi được AI trực tuyến: ${lastError}. Đang dùng gia sư offline.)\n\n` : '';
     const hits = retrieve(ch, question);
     if (!hits.length) {
       const topics = ch.topics.map((t) => t.title).join(', ');
-      return `Mình chưa tìm thấy đoạn nào trong bài giảng khớp với câu hỏi. Chương này gồm: ${topics}. Bạn thử hỏi cụ thể hơn, ví dụ “${ch.topics[0]?.title} là gì?”`;
+      return note + `Mình chưa tìm thấy đoạn nào trong bài giảng khớp với câu hỏi. Chương này gồm: ${topics}. Bạn thử hỏi cụ thể hơn, ví dụ “${ch.topics[0]?.title} là gì?”`;
     }
     const t = hits[0].topic.title;
-    return `Theo bài giảng (${t}):\n` + hits.map((h) => '• ' + h.s).join('\n') + `\n\nTự kiểm tra: bạn có thể giải thích lại “${t}” bằng lời của mình và cho một ví dụ không?`;
+    return note + `Theo bài giảng (${t}):\n` + hits.map((h) => '• ' + h.s).join('\n') + `\n\nTự kiểm tra: bạn có thể giải thích lại “${t}” bằng lời của mình và cho một ví dụ không?`;
   }
 
   async function hint(ch, q) {
@@ -891,7 +923,41 @@ window.TL = window.TL || {};
     return parts.join('\n');
   }
 
-  TL.ai = { chat, hint, explain, checkReasoning, retrieve, sentencesOf, online: () => !!TL.store.state.settings.apiKey, _shuffle: shuffle };
+
+  // Sinh câu hỏi trắc nghiệm từ bài giảng bằng AI. Trả về số câu tạo được (0 nếu chưa có key / lỗi).
+  async function generateQuestions(chapters, perChapter = 8) {
+    if (!online()) return 0;
+    const { uid } = TL.u;
+    let made = 0;
+    for (const ch of chapters) {
+      const raw = await callLLM(
+        'Bạn là giảng viên ra đề bằng tiếng Việt. Chỉ trả về JSON hợp lệ, không thêm chữ nào khác.',
+        `Dựa CHỈ trên bài giảng dưới đây, hãy ra ${perChapter} câu trắc nghiệm (mỗi câu đúng 4 lựa chọn, đúng 1 đáp án).\n` +
+        'Trả về mảng JSON, mỗi phần tử có dạng: {"topic": "tên chủ đề", "prompt": "câu hỏi", "options": ["A","B","C","D"], "answer": số thứ tự đáp án đúng bắt đầu từ 0, "explain": "giải thích ngắn", "hint": "gợi ý không lộ đáp án", "keywords": ["từ khoá"], "level": 1|2|3 (1 dễ, 3 khó)}.\n' +
+        'Các lựa chọn sai phải hợp lý, không trùng nhau.\n\nBÀI GIẢNG:\n' + lessonText(ch), { json: true });
+      if (!raw) continue;
+      let arr;
+      try { arr = JSON.parse(raw.replace(/^```(?:json)?|```$/g, '').trim()); } catch (e) { continue; }
+      if (!Array.isArray(arr)) arr = arr?.questions;
+      if (!Array.isArray(arr)) continue;
+      let rr = 0;
+      arr.forEach((o) => {
+        if (!o || !o.prompt || !Array.isArray(o.options) || o.options.length < 2) return;
+        const ans = Number(o.answer);
+        if (!Number.isInteger(ans) || ans < 0 || ans >= o.options.length) return;
+        const tp = ch.topics.find((t) => o.topic && t.title.toLowerCase().includes(String(o.topic).toLowerCase())) || ch.topics[rr % ch.topics.length];
+        const stage = [1, 2, 2, 3][rr++ % 4];
+        ch.questions.push({ id: uid('q'), topicId: tp.id, stage, type: 'mcq', prompt: String(o.prompt), options: o.options.map(String), answer: ans,
+          explain: String(o.explain || ''), hint: String(o.hint || ''), keywords: (o.keywords || []).map((k) => String(k).toLowerCase()),
+          source: 'ai', status: 'pending', verified: true });
+        made++;
+      });
+    }
+    return made;
+  }
+
+  const online = () => !!(TL.store.state.settings.apiKey || '').trim();
+  TL.ai = { chat, hint, explain, checkReasoning, retrieve, sentencesOf, online, generateQuestions, lastError: () => lastError, _shuffle: shuffle };
 })(window.TL);
 
 </script>
@@ -1845,7 +1911,10 @@ window.TL = window.TL || {};
     }
     TL.importer.attachQuestions(chapters, teacher);
     const need = chapters.filter((c) => c.questions.length < 6);
-    const made = need.length ? TL.importer.generateQuestions(need) : 0;
+    let made = 0;
+    if (need.length && TL.ai.online()) { toast('AI đang sinh câu hỏi…'); made = await TL.ai.generateQuestions(need); }
+    const still = chapters.filter((c) => c.questions.length < 6);
+    if (still.length) made += TL.importer.generateQuestions(still);
     S().state.draft = { title: S().state.draftName || chapters[0]?.title || 'Khoá học mới', chapters, teacherCount: teacher.length, aiCount: made };
     S().save();
     toast(`Đã tách ${chapters.length} chương · ${teacher.length} câu của bạn · ${made} câu AI sinh cần duyệt.`);
@@ -2057,9 +2126,11 @@ Tổng doanh thu bằng giá nhân với lượng bán. Khi cầu co giãn, gi�
           <label style="display:flex;gap:10px;align-items:center"><input type="checkbox" id="s_unlockAll" ${s.unlockAll ? 'checked' : ''}> Mở khoá tất cả chương (chế độ xem thử cho giảng viên)</label>
         </section>
         <section class="card col gap16"><h2>Gia sư AI</h2>
-          <p class="muted small">Mặc định dùng gia sư offline dựa trên nội dung bài giảng. Nhập OpenAI API key để dùng mô hình thật (key chỉ lưu trên trình duyệt này).</p>
-          <div class="grid2"><div class="field"><label for="s_apiKey">OpenAI API key</label><input id="s_apiKey" data-k="apiKey" type="password" value="${esc(s.apiKey)}" placeholder="sk-..." autocomplete="off"></div>
-          <div class="field"><label for="s_model">Mô hình</label><input id="s_model" data-k="model" value="${esc(s.model)}"></div></div>
+          <p class="muted small">Nhập API key của Google Gemini (lấy miễn phí tại aistudio.google.com → Get API key) để dùng AI thật cho gia sư, gợi ý, chấm lập luận và sinh câu hỏi. Chưa có key thì app dùng gia sư offline. Key chỉ lưu trên trình duyệt này.</p>
+          <div class="grid2"><div class="field"><label for="s_provider">Nhà cung cấp</label><select id="s_provider" data-k="provider"><option value="gemini" ${s.provider !== 'openai' ? 'selected' : ''}>Google Gemini</option><option value="openai" ${s.provider === 'openai' ? 'selected' : ''}>OpenAI</option></select></div>
+          <div class="field"><label for="s_model">Mô hình</label><input id="s_model" data-k="model" value="${esc(s.model)}"><span class="hint">Gemini: gemini-2.5-flash · OpenAI: gpt-4o-mini</span></div></div>
+          <div class="field"><label for="s_apiKey">API key</label><input id="s_apiKey" data-k="apiKey" type="password" value="${esc(s.apiKey)}" placeholder="AIza..." autocomplete="off"></div>
+          <div><button class="btn ghost" data-act="testai" type="button">Kiểm tra kết nối AI</button></div>
         </section>
         <div><button class="btn" data-act="save">Lưu cài đặt</button></div>
         <section class="card col gap14"><h2>Dữ liệu</h2>
@@ -2079,6 +2150,13 @@ Tổng doanh thu bằng giá nhân với lượng bán. Khi cầu co giãn, gi�
         st.settings.testMinutes = Math.max(1, st.settings.testMinutes);
         st.settings.unlockAll = root.querySelector('#s_unlockAll').checked;
         S().save(); toast('Đã lưu cài đặt.'); TL.app.render();
+      });
+      act('testai', async () => {
+        root.querySelectorAll('[data-k]').forEach((i) => { if (['provider', 'model', 'apiKey'].includes(i.dataset.k)) st.settings[i.dataset.k] = i.value.trim(); });
+        if (!TL.ai.online()) return toast('Hãy nhập API key trước.');
+        toast('Đang kiểm tra…');
+        const r = await TL.ai.chat(S().chapter(S().state.course.chapters[0].id), 'Xin chào, trả lời đúng một câu ngắn.');
+        toast(TL.ai.lastError() ? 'Lỗi: ' + TL.ai.lastError() : 'Kết nối AI thành công.');
       });
       act('skip', () => { Object.values(st.progress).forEach((p) => { p.s3.cooldownUntil = 0; }); S().save(); toast('Đã mở đề biến thể cho các chương đang chờ.'); });
       act('demo', async () => { if (await confirmBox('Dùng khoá mẫu?', 'Khoá học hiện tại và tiến độ sẽ được thay bằng khoá mẫu.', 'Dùng khoá mẫu')) { S().replaceCourse(TL.data.demoCourse()); location.hash = '#/'; } });
